@@ -1,0 +1,142 @@
+diff --git a/ggml/src/ggml-cuda/fattn-mma-f16.cuh b/ggml/src/ggml-cuda/fattn-mma-f16.cuh
+--- a/ggml/src/ggml-cuda/fattn-mma-f16.cuh
++++ b/ggml/src/ggml-cuda/fattn-mma-f16.cuh
+@@ -1444,6 +1444,30 @@
+     } else {
+         constexpr bool oob_check = false;
+         for (; kb0 < kb0_stop-1; ++kb0) {
++#if defined(__gfx1151__) && defined(AMD_WMMA_AVAILABLE)
++            // A Nano DSA mask has exactly +0 or -inf entries. Skip only a
++            // completely masked tile. Keep the original stream-K partitions,
++            // live tile order, accumulation lanes and final fixup iteration.
++            if constexpr (DKQ == 256 && DV == 256 && ncols1 == 8 && ncols2 == 8 &&
++                          !bias_indexed && !use_logit_softcap && !use_sparse && nstages == 0) {
++                if (mask_h && !indices && gqa_ratio == 16 && ne11 >= 16384 &&
++                    ne01.z == 256 && stride_mask == ne11) {
++                    const int tid = threadIdx.y*warp_size + threadIdx.x;
++                    int live = 0;
++#pragma unroll
++                    for (int i = tid; i < ncols1*nbatch_fa/2; i += nwarps*warp_size) {
++                        const int row = jt*ncols1 + i/(nbatch_fa/2);
++                        const int col = kb0*nbatch_fa + (2*i)%nbatch_fa;
++                        uint32_t bits;
++                        ggml_cuda_memcpy_1<sizeof(bits)>(&bits, mask_h + int64_t(row)*stride_mask + col);
++                        live |= bits != 0xfc00fc00u;
++                    }
++                    if (!__syncthreads_or(live)) {
++                        continue;
++                    }
++                }
++            }
++#endif
+             constexpr bool last_iter = false;
+             constexpr int  k_VKQ_sup = nbatch_fa;
+             flash_attn_ext_f16_iter
+diff --git a/ggml/src/ggml-cuda/lightning-indexer.cu b/ggml/src/ggml-cuda/lightning-indexer.cu
+--- a/ggml/src/ggml-cuda/lightning-indexer.cu
++++ b/ggml/src/ggml-cuda/lightning-indexer.cu
+@@ -351,11 +351,13 @@
+ 
+     GGML_UNUSED_VARS(n_stream, nb2, nbk1, nbw2, nbm2);
+     constexpr int THREADS_PER_BLOCK = WARPS_PER_BLOCK * WARP_SIZE;
+-    constexpr int TOKENS_PER_BLOCK  = LIGHTNING_INDEXER_TILE_TOKENS;
++    // The 128-key gfx1151 specialization shares each key across 16 queries.
++    constexpr bool wide_tile = K_VECS_PER_BLOCK == 128 && N_HEAD == 4 && TYPE_K == GGML_TYPE_F16;
++    constexpr int TOKENS_PER_BLOCK  = wide_tile ? 16 : LIGHTNING_INDEXER_TILE_TOKENS;
+     constexpr int KEY_LANES         = THREADS_PER_BLOCK / TOKENS_PER_BLOCK;
+     constexpr int KEYS_PER_THREAD   = K_VECS_PER_BLOCK / KEY_LANES;
+     constexpr int N_EMBD_H2         = N_EMBD / 2;
+-    constexpr int HEADS_PER_PASS    = N_HEAD < LIGHTNING_INDEXER_TILE_HEADS_PER_PASS ? N_HEAD : LIGHTNING_INDEXER_TILE_HEADS_PER_PASS;
++    constexpr int HEADS_PER_PASS    = wide_tile ? 2 : (N_HEAD < LIGHTNING_INDEXER_TILE_HEADS_PER_PASS ? N_HEAD : LIGHTNING_INDEXER_TILE_HEADS_PER_PASS);
+ 
+     static_assert(THREADS_PER_BLOCK % TOKENS_PER_BLOCK == 0, "threads must cover the token tile");
+     static_assert(K_VECS_PER_BLOCK % KEY_LANES == 0, "key lanes must cover the key tile");
+@@ -671,6 +673,19 @@
+             GGML_ABORT("fatal error");
+         }
+     } else if (n_embd == 128 && n_head == 4 && n_batch >= LIGHTNING_INDEXER_TILE_TOKENS) {
++#if defined(GGML_USE_HIP)
++        // Same 128 ordered FMAs per dot and unchanged head reduction order.
++        if (n_batch == 256 && k->type == GGML_TYPE_F16 && n_kv >= 8192 &&
++            cc == GGML_CUDA_CC_OFFSET_AMD + 0x1151) {
++            constexpr int WARPS_PER_BLOCK = 8;
++            constexpr int K_VECS_PER_BLOCK = 128;
++            dim3 block(32, WARPS_PER_BLOCK);
++            dim3 grid((n_kv+127)/128, (n_batch+15)/16, n_stream);
++            LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_tile, 128, 4, k, GGML_TYPE_F16)
++            GGML_ABORT("unexpected key type");
++            return;
++        }
++#endif
+         // too few heads for a wmma tile, the tile kernel shares the keys across the tokens
+         constexpr int WARPS_PER_BLOCK = 8;
+         constexpr int K_VECS_PER_BLOCK = 64;
+diff --git a/ggml/src/ggml-cuda/top-k.cu b/ggml/src/ggml-cuda/top-k.cu
+--- a/ggml/src/ggml-cuda/top-k.cu
++++ b/ggml/src/ggml-cuda/top-k.cu
+@@ -105,7 +105,7 @@
+     }
+ }
+ 
+-template<int BLOCK_SIZE, int RADIX_BITS>
++template<int BLOCK_SIZE, int RADIX_BITS, int STRIPES = 1>
+ static __global__ void top_k_radix_histogram(
+         const float * __restrict__ src,
+         const top_k_radix_state * __restrict__ states,
+@@ -122,23 +122,27 @@
+     const float * row_src = src + (size_t) row * ncols;
+     const int64_t col_begin = (int64_t) row_block * block_cols;
+     const int64_t col_end   = min(col_begin + block_cols, (int64_t) ncols);
+-    __shared__ int histogram[NBINS];
+-
+-    histogram[tid] = 0;
++    __shared__ int histogram[NBINS*STRIPES];
++
++#pragma unroll
++    for (int i = 0; i < STRIPES; ++i) histogram[i*NBINS + tid] = 0;
+     __syncthreads();
+ 
+     const top_k_radix_state state = states[row];
+     for (int64_t col = col_begin + tid; col < col_end; col += BLOCK_SIZE) {
+         const uint32_t key = top_k_float_to_ordered(row_src[col]);
+         if ((key & state.prefix_mask) == state.prefix) {
+-            atomicAdd(&histogram[(key >> shift) & (NBINS - 1)], 1);
++            atomicAdd(&histogram[((key >> shift) & (NBINS - 1))*STRIPES + (tid % STRIPES)], 1);
+         }
+     }
+     __syncthreads();
+ 
+     const size_t histogram_offset =
+         ((size_t) row * blocks_per_row + row_block) * NBINS;
+-    block_histograms[histogram_offset + tid] = histogram[tid];
++    int sum = 0;
++#pragma unroll
++    for (int i = 0; i < STRIPES; ++i) sum += histogram[tid*STRIPES + i];
++    block_histograms[histogram_offset + tid] = sum;
+ }
+ 
+ template<int BLOCK_SIZE, int RADIX_BITS>
+@@ -275,9 +279,20 @@
+ 
+         const dim3 row_grid(blocks_per_row * iter_nrows);
+         for (int shift = 32 - RADIX_BITS; shift >= 0; shift -= RADIX_BITS) {
+-            top_k_radix_histogram<BLOCK_SIZE, RADIX_BITS>
+-                <<<row_grid, BLOCK_SIZE, 0, stream>>>(
+-                    src, states, histograms, ncols, block_cols, blocks_per_row, shift);
++#if defined(__HIP_PLATFORM_AMD__)
++            // Keep integer bin counts and the existing rank/tie logic. Spread contended bins
++            // across four LDS locations only on large Nano rows.
++            if (k == 2048 && ncols >= 65536 && nrows == 256) {
++                top_k_radix_histogram<BLOCK_SIZE, RADIX_BITS, 4>
++                    <<<row_grid, BLOCK_SIZE, 0, stream>>>(
++                        src, states, histograms, ncols, block_cols, blocks_per_row, shift);
++            } else
++#endif
++            {
++                top_k_radix_histogram<BLOCK_SIZE, RADIX_BITS>
++                    <<<row_grid, BLOCK_SIZE, 0, stream>>>(
++                        src, states, histograms, ncols, block_cols, blocks_per_row, shift);
++            }
+             top_k_radix_select<BLOCK_SIZE, RADIX_BITS>
+                 <<<iter_nrows, BLOCK_SIZE, 0, stream>>>(histograms, states, blocks_per_row, shift);
+         }

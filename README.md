@@ -2,6 +2,8 @@
 
 This fork adds [experimental HIP masks and prefill graph reuse](docs/prefill.md) behind separate switches. The original performance figures below describe the upstream version.
 
+See [gfx1151 kernel experiments](docs/gfx1151.md) for the optional Lightning Indexer, radix Top-K and masked attention patch, byte comparisons and HTTP benchmark.
+
 A [Gufo](https://github.com/gufo-org/gufo) text-generation extension for Mistral 5 Nano (`mistralai/NemoChonk-Nano-95B-A7B-Preview`, 95.2B total / ~6.7B active) on AMD Strix Halo (`Ryzen AI MAX+ 395` / `Radeon 8060S` / `gfx1151`, 128 GiB unified LPDDR5X-8000, Fedora 44).
 
 It keeps all 90.2B routed expert parameters in native packed `MXFP4`, quantizes the 4.95B dense linear weights to `Q8_0`, runs a standalone GGML `ROCm0` graph with `ggml-cuda` fusions enabled, adds **MTP depth-3** speculative decoding with 4-slot fused Gated DeltaProduct (GDP) state rollback, and supports the **30-layer Pixtral vision encoder** (`--mmproj`, `BF16`) with lazy encoding and prefix-cache reuse across images.
