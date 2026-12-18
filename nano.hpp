@@ -9,6 +9,7 @@ namespace nano {
 constexpr unsigned vocab_size = 262144;
 constexpr unsigned hidden_dim = 3072;
 constexpr unsigned batch_size = 256;
+constexpr int max_context_tokens = 524288;
 constexpr unsigned max_draft = 3;
 class Engine {
     struct Impl;
@@ -18,6 +19,9 @@ public:
     ~Engine();
     bool has_mtp() const;
     void reset();
+#ifdef NANO_PARITY_PROBE
+    void reset_with_zero_prefix_for_test(int position);
+#endif
     // A step consumes the whole span, exposing logits for the last token only.
     void step(std::span<const int32_t> tokens);
     // Consumes n = embd.size() / hidden_dim precomputed input embeddings (e.g. vision patches).

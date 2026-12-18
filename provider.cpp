@@ -206,7 +206,7 @@ class Runner final : public ext::TextModelRunner {
     }
 public:
     explicit Runner(const ext::TextRunnerOptions &o):capacity(o.max_context?o.max_context:32768){
-        if(capacity>262144 || o.session_count!=1)throw std::invalid_argument("Nano requires one session and context <=262144");
+        if(capacity>nano::max_context_tokens || o.session_count!=1)throw std::invalid_argument("Nano requires one session and context <= "+std::to_string(nano::max_context_tokens));
         if(!o.disk_cache.directory.empty())throw std::invalid_argument("Nano supports RAM cache only");
         auto mp=llama_model_default_params();mp.vocab_only=true;mp.n_gpu_layers=0;
         vocab_model.reset(llama_model_load_from_file(o.model_path.c_str(),mp));

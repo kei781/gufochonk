@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <cstdlib>
 #include <fstream>
 #include <numeric>
 #include <stdexcept>
@@ -23,8 +24,63 @@ constexpr int max_verify=int(max_draft)+1;
 constexpr float eps=1e-5f;
 static int round_context(int n) { return ((n+255)/256)*256; }
 static void check(bool ok, const std::string &why) { if(!ok) throw std::runtime_error(why); }
+static bool enabled(const char *key) {
+    const char *value=std::getenv(key);
+    return value && std::strcmp(value,"1")==0;
+}
+#ifdef NANO_HIP_MASK
+const char *fill_device_mask(void *,int,int,int);
+#endif
+static void upload_mask(T mask,int window,int n,int start) {
+#ifdef NANO_HIP_MASK
+    if(enabled("NANO_GPU_MASK")) {
+        check(mask->data && mask->type==GGML_TYPE_F16 && ggml_is_contiguous(mask) &&
+              mask->ne[0]==window && mask->ne[1]==n && !ggml_backend_buffer_is_host(mask->buffer),
+              "Invalid ROCm mask layout");
+        if(auto err=fill_device_mask(mask->data,window,n,start))
+            throw std::runtime_error(std::string("HIP mask: ")+err);
+        return;
+    }
+#else
+    check(!enabled("NANO_GPU_MASK"),"Rebuild with NEMOCHONK_HIP_MASK=ON");
+#endif
+    std::vector<uint16_t> bits(size_t(n)*window,0xfc00);
+    for(int i=0;i<n;i++) std::fill_n(bits.data()+size_t(i)*window,start+i+1,0);
+    ggml_backend_tensor_set(mask,bits.data(),0,bits.size()*sizeof(uint16_t));
+}
 struct History { T conv{}, rec{}, rec_hist{}, conv_hist{}, key{}, val{}, index{}; };
+// Cache only the unallocated graph topology. Never replay a captured HIP
+// launch with a new shape or round a window beyond the reference length.
+struct PrefillTemplate {
+    std::vector<std::pair<T,ggml_tensor>> original;
+    std::vector<T> order;
+    std::vector<std::pair<T,int>> dimensions;
+
+    T track(T t,int axis) {
+        dimensions.emplace_back(t,axis);
+        return t;
+    }
+    void save(ggml_context *ctx,ggml_cgraph *graph,int window) {
+        for(auto [t,axis]:dimensions)
+            check(ggml_is_contiguous(t) && t->ne[axis]==window,"Unexpected prefill tensor layout");
+        auto nodes=ggml_graph_nodes(graph);
+        order.assign(nodes,nodes+ggml_graph_n_nodes(graph));
+        for(auto t=ggml_get_first_tensor(ctx);t;t=ggml_get_next_tensor(ctx,t))
+            original.emplace_back(t,*t);
+    }
+    void restore(ggml_cgraph *graph,int window) {
+        check(int(order.size())==ggml_graph_n_nodes(graph),"Changed prefill graph");
+        std::copy(order.begin(),order.end(),ggml_graph_nodes(graph));
+        for(const auto &[t,value]:original) *t=value;
+        for(auto [t,axis]:dimensions) {
+            t->ne[axis]=window;
+            for(int i=axis+1;i<GGML_MAX_DIMS;i++) t->nb[i]=t->nb[i-1]*t->ne[i-1];
+        }
+    }
+};
 struct Graph {
+    std::unique_ptr<PrefillTemplate> prefill;
+    T track(T t,int axis) { return prefill ? prefill->track(t,axis) : t; }
     ggml_context_ptr storage;
     ggml_cgraph *graph{};
     T ids{}, embd_in{}, pos{}, mask{}, h_in{}, result{}, hidden{};
@@ -144,7 +200,7 @@ struct Engine::Impl {
     }
 
     explicit Impl(const std::string &path,int limit,const std::string &mtp_path):capacity(limit) {
-        check(limit>0 && limit<=262144,"Nano supports contexts up to 262144");
+        check(limit>0 && limit<=nano::max_context_tokens,"Nano context exceeds supported range");
         device.reset(ggml_backend_init_by_name("ROCm0",nullptr));
         check(bool(device),"No GPU backend");
         cpu.reset(ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU,nullptr));
@@ -299,7 +355,7 @@ struct Engine::Impl {
         T attention(T x,History &s) {
             auto append=[&](T dest,T rows){
                 commit(ggml_set_rows(c,dest,rows,p.pos));
-                return ggml_view_2d(c,dest,dest->ne[0],p.window,dest->nb[1],0);
+                return p.track(ggml_view_2d(c,dest,dest->ne[0],p.window,dest->nb[1],0),1);
             };
             auto ln=[&](T t,std::string name){return ggml_add(c,ggml_mul(c,ggml_norm(c,t,1e-6f),w(name+".weight")),w(name+".bias"));};
             auto ik=append(s.index,ln(mm("indexer.attn_k",x),"indexer.k_norm"));
@@ -307,9 +363,10 @@ struct Engine::Impl {
             if(p.window>2048) {
                 auto iq=ggml_reshape_3d(c,mm("indexer.attn_q_b",ln(x,"indexer.q_norm")),128,4,n);
                 auto iw=ggml_scale(c,mm("indexer.proj",x),1.f/std::sqrt(512.f));
-                auto score=ggml_lightning_indexer(c,iq,ggml_reshape_3d(c,ik,128,1,p.window),iw,mask);
+                auto index=p.track(ggml_reshape_3d(c,ik,128,1,p.window),2);
+                auto score=p.track(ggml_lightning_indexer(c,iq,index,iw,mask),0);
                 auto ids=ggml_reshape_2d(c,ggml_cont(c,ggml_top_k(c,score,2048)),2048,n);
-                mask=ggml_top_k_mask(c,mask,ids,nullptr,nullptr,nullptr);
+                mask=p.track(ggml_top_k_mask(c,mask,ids,nullptr,nullptr,nullptr),0);
             }
             auto key=append(s.key,mm("attn_k",x));
             auto val=append(s.val,mm("attn_v",x));
@@ -334,7 +391,7 @@ struct Engine::Impl {
         void build() {
             p.graph=ggml_new_graph_custom(c,16384,false);
             p.pos=ggml_new_tensor_1d(c,GGML_TYPE_I64,n);
-            p.mask=ggml_new_tensor_2d(c,GGML_TYPE_F16,p.window,n);
+            p.mask=p.track(ggml_new_tensor_2d(c,GGML_TYPE_F16,p.window,n),0);
             ggml_set_input(p.pos); ggml_set_input(p.mask);
             T emb=nullptr;
             if(use_embd) {
@@ -390,6 +447,7 @@ struct Engine::Impl {
                 ggml_set_output(p.result);
                 commit(p.result);
             }
+            if(p.prefill) p.prefill->save(c,p.graph,p.window);
             finalize(m.sched.get());
         }
         void build_mtp(ggml_backend_sched_t target_sched, bool compute_logits) {
@@ -398,7 +456,7 @@ struct Engine::Impl {
             p.h_in=ggml_new_tensor_2d(c,GGML_TYPE_F32,dim,n);
             ggml_set_input(p.pos); ggml_set_input(p.h_in);
             if(compute_logits) {
-                p.mask=ggml_new_tensor_2d(c,GGML_TYPE_F16,p.window,n);
+                p.mask=p.track(ggml_new_tensor_2d(c,GGML_TYPE_F16,p.window,n),0);
                 ggml_set_input(p.mask);
             }
             prefix="mtp.";
@@ -471,9 +529,7 @@ struct Engine::Impl {
         else ggml_backend_tensor_set(gp->ids,ids.data(),0,size_t(n)*4);
         ggml_backend_tensor_set(gp->h_in,h_in,0,size_t(n)*dim*sizeof(float));
         if(compute_logits) {
-            std::vector<uint16_t> mask(size_t(n)*win,0xfc00);
-            for(int i=0;i<n;i++) std::fill_n(mask.data()+size_t(i)*win,start_pos+i+1,0);
-            ggml_backend_tensor_set(gp->mask,mask.data(),0,mask.size()*2);
+            upload_mask(gp->mask,win,n,start_pos);
         }
         check(ggml_backend_sched_graph_compute(sp,gp->graph)==GGML_STATUS_SUCCESS,"MTP GPU execution failed");
         if(compute_logits) {
@@ -497,21 +553,28 @@ struct Engine::Impl {
         if(verify_mode) check(mtp_enabled && n<=max_verify,"Invalid verify call");
         const bool need_hidden=mtp_enabled;
         const int win=round_context(at+n);
-        if(n!=plan.count || win!=plan.window || verify_mode!=plan.verify_mode ||
+        // Only full text batches above the DSA transition share a topology.
+        const bool reuse=enabled("NANO_REUSE_PREFILL") && n==int(batch_size) &&
+                         !verify_mode && !use_embd && win>2048;
+        if(reuse && plan.prefill && plan.window!=win) {
+            ggml_backend_sched_reset(sched.get());
+            plan.prefill->restore(plan.graph,win);
+            plan.window=win;
+            Builder{*this,plan,plan.storage.get(),n,{},false,need_hidden,false}.finalize(sched.get());
+        } else if(n!=plan.count || win!=plan.window || verify_mode!=plan.verify_mode ||
            need_hidden!=plan.need_hidden || use_embd!=plan.use_embd) {
             ggml_backend_sched_reset(sched.get());
             plan={}; plan.count=n; plan.window=win; plan.verify_mode=verify_mode;
             plan.need_hidden=need_hidden; plan.use_embd=use_embd;
+            if(reuse) plan.prefill=std::make_unique<PrefillTemplate>();
             plan.storage.reset(ggml_init({32u<<20,nullptr,true}));
             Builder{*this,plan,plan.storage.get(),n,{},verify_mode,need_hidden,use_embd}.build();
         }
         std::vector<int64_t> pos(n); std::iota(pos.begin(),pos.end(),at);
-        std::vector<uint16_t> mask(size_t(n)*plan.window,0xfc00);
-        for(int i=0;i<n;i++) std::fill_n(mask.data()+size_t(i)*plan.window,at+i+1,0);
         ggml_backend_tensor_set(plan.pos,pos.data(),0,size_t(n)*8);
         if(use_embd) ggml_backend_tensor_set(plan.embd_in,embd_in.data(),0,size_t(n)*dim*sizeof(float));
         else ggml_backend_tensor_set(plan.ids,ids.data(),0,size_t(n)*4);
-        ggml_backend_tensor_set(plan.mask,mask.data(),0,mask.size()*2);
+        upload_mask(plan.mask,win,n,at);
         check(ggml_backend_sched_graph_compute(sched.get(),plan.graph)==GGML_STATUS_SUCCESS,"GPU execution failed");
         if(verify_mode) {
             ggml_backend_tensor_get(plan.hidden,verify_hidden_buf.data(),0,size_t(n)*dim*sizeof(float));
@@ -663,6 +726,15 @@ void Engine::reset(){
     impl->mtp_meta_state={};
     ggml_backend_buffer_clear(impl->memory.get(),0);
 }
+#ifdef NANO_PARITY_PROBE
+// Exercise long-window shapes with synthetic KV state, never exposed in serving.
+void Engine::reset_with_zero_prefix_for_test(int position) {
+    check(position>0 && position<impl->capacity,"Bad synthetic prefix");
+    reset();
+    impl->at=position;
+    impl->mtp_meta_state.mtp_at=position-1;
+}
+#endif
 void Engine::step(std::span<const int32_t> tokens){
     check(impl->verify_count==0,"Uncommitted verify before step");
     impl->run_trunk(tokens,{},false);

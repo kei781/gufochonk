@@ -1,5 +1,7 @@
 # NemoChonk Nano on AMD Strix Halo (`gfx1151`) via Gufo
 
+This fork adds [experimental HIP masks and prefill graph reuse](docs/prefill.md) behind separate switches. The original performance figures below describe the upstream version.
+
 A [Gufo](https://github.com/gufo-org/gufo) text-generation extension for Mistral 5 Nano (`mistralai/NemoChonk-Nano-95B-A7B-Preview`, 95.2B total / ~6.7B active) on AMD Strix Halo (`Ryzen AI MAX+ 395` / `Radeon 8060S` / `gfx1151`, 128 GiB unified LPDDR5X-8000, Fedora 44).
 
 It keeps all 90.2B routed expert parameters in native packed `MXFP4`, quantizes the 4.95B dense linear weights to `Q8_0`, runs a standalone GGML `ROCm0` graph with `ggml-cuda` fusions enabled, adds **MTP depth-3** speculative decoding with 4-slot fused Gated DeltaProduct (GDP) state rollback, and supports the **30-layer Pixtral vision encoder** (`--mmproj`, `BF16`) with lazy encoding and prefix-cache reuse across images.
@@ -241,5 +243,5 @@ Per-round MTP timing in [tools/probe-mtp.cpp](tools/probe-mtp.cpp) (80-token cod
 
 1. **Packaging & installation (top priority):** Linking against a prebuilt external `llama.cpp` HIP tree keeps the code small, but makes setup multi-step. Next steps are automating the `ggml`/`mtmd` build (or vendoring the needed kernels directly as Gufo's `deepseek41flash` extension does) and upstreaming the two small patches in [patches/gufo-nemochonk.patch](patches/gufo-nemochonk.patch) to `gufo-org/gufo`.
 2. **Quality evaluation:** Run a formal perplexity sweep (`BF16` vs `Q8_0` dense on WikiText/code) to quantify the dense-weight quantization delta directly.
-3. **Runtime scope:** Currently 1 session and capped at 262,144 context (F16 KV + indexer cache is only `11.25 KB/tok` across the 8 Sparse MQA layers + MTP, i.e., `1.44 GiB` at 128k and `2.88 GiB` at 256k).
+3. **Runtime scope:** One session, up to 524,288 tokens. With MTP the FP16 KV and indexer caches use 11.25 KiB/token, or 5.625 GiB at 512K, excluding snapshots and scratch buffers.
 4. **Speculative tuning:** Adaptive draft depth or depth 4–5 on high-acceptance spans after packaging is clean.
